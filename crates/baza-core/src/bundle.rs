@@ -2,8 +2,14 @@ use std::fmt;
 use std::sync::Arc;
 
 /// The final path segment of a [`crate::container::Container`].
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BundleName(Arc<str>);
+
+impl Default for BundleName {
+    fn default() -> Self {
+        Self(Arc::from(""))
+    }
+}
 
 impl BundleName {
     pub fn new(name: impl Into<String>) -> Self {

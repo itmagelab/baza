@@ -67,11 +67,14 @@ where
 #[cfg(target_arch = "wasm32")]
 pub async fn with_backend<F, Fut, R>(f: F) -> BazaR<R>
 where
-    F: FnOnce(&self::web::WebStorage) -> Fut,
+    F: FnOnce(&'static self::web::WebStorage) -> Fut,
     Fut: std::future::Future<Output = BazaR<R>>,
 {
-    let backend = self::web::WebStorage::new().await?;
-    f(&backend).await
+    // WASM runs on a single thread and the type alias `Fut` cannot borrow
+    // from a temporary, so the handle is kept alive for the program lifetime.
+    let backend: &'static self::web::WebStorage =
+        Box::leak(Box::new(self::web::WebStorage::new().await?));
+    f(backend).await
 }
 
 pub fn initialize() -> BazaR<()> {
