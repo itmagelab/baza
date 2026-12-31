@@ -1,16 +1,16 @@
-use std::{cell::RefCell, fmt, rc::Rc};
+use std::fmt;
 
-use bundle::Bundle;
 use exn::ResultExt;
-use io::Read;
-use r#box::BoxRef;
 
-use super::*;
+use crate::bundle::BundleName;
+use crate::r#box::BoxName;
+use crate::{storage, BazaR, Config, Password};
 
 // cover, container, box, bundle
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Container {
-    pub boxes: Vec<BoxRef>,
+    pub boxes: Vec<BoxName>,
+    pub bundle: BundleName,
 }
 
 impl fmt::Display for Container {
@@ -21,59 +21,45 @@ impl fmt::Display for Container {
 
 #[derive(Debug, Default, Clone)]
 pub struct ContainerBuilder {
-    boxes: Vec<BoxRef>,
+    boxes: Vec<BoxName>,
+    bundle: Option<BundleName>,
 }
 
 impl ContainerBuilder {
     pub fn new() -> Self {
-        Self { boxes: vec![] }
+        Self::default()
     }
 
     pub fn create_from_str(mut self, name: String) -> BazaR<Self> {
-        let mut pack: Vec<&str> = name
+        let delimiter = &Config::get().main.box_delimiter;
+        let mut parts: Vec<String> = name
             .trim()
-            .split(&Config::get().main.box_delimiter)
+            .split(delimiter.as_str())
+            .map(str::to_owned)
             .collect();
-        let Some(bundle) = pack.pop() else {
+
+        let Some(bundle_name) = parts.pop() else {
             return Err(
                 crate::error::Error::Message("Failed to parse container name".into()).into(),
             );
         };
-        for r#box in pack {
-            let r#box = r#box::r#Box::new(r#box.to_string(), None);
-            self.add_box(r#box);
-        }
-        let bundle = Bundle::new(bundle.to_string())?;
-        self.add_bundle(bundle)?;
-        Ok(self)
-    }
 
-    fn add_box(&mut self, mut r#box: r#box::r#Box) -> &mut Self {
-        r#box.parent = self.boxes.last().map(Rc::clone);
-        self.boxes.push(Rc::new(RefCell::new(r#box)));
-        self
-    }
-
-    fn add_bundle(&mut self, mut bundle: Bundle) -> BazaR<&mut Self> {
-        if let Some(r#box) = self.boxes.last() {
-            bundle.parent = Some(Rc::clone(r#box));
-            let mut ptr = r#box.borrow().ptr();
-            ptr.push(bundle.name.to_string());
-            r#box
-                .borrow_mut()
-                .bundles
-                .push(Rc::new(RefCell::new(bundle)));
-        } else {
-            exn::bail!(crate::error::Error::Message(
-                "Failed to add bundle to empty container".into()
-            ));
+        if parts.is_empty() {
+            return Err(
+                crate::error::Error::Message("Failed to parse container name".into()).into(),
+            );
         }
+
+        self.boxes = parts.into_iter().map(BoxName::new).collect();
+        self.bundle = Some(BundleName::new(bundle_name));
         Ok(self)
     }
 
     pub fn build(self) -> Container {
-        let Self { boxes } = self;
-        Container { boxes }
+        Container {
+            boxes: self.boxes,
+            bundle: self.bundle.unwrap_or_default(),
+        }
     }
 }
 
@@ -84,11 +70,16 @@ impl Container {
 
     async fn read(&mut self) -> BazaR<()> {
         let name = self.name();
-        let content = storage::get_content(&name).await?;
         #[cfg(not(target_arch = "wasm32"))]
-        crate::m(&content, crate::MessageType::Clean);
+        {
+            let content = storage::get_content(&name).await?;
+            crate::m(&content, crate::MessageType::Clean);
+        }
         #[cfg(target_arch = "wasm32")]
-        tracing::info!("Content: {}", content);
+        {
+            storage::get_content(&name).await?;
+            tracing::debug!("Bundle content loaded");
+        }
         Ok(())
     }
 
@@ -96,12 +87,14 @@ impl Container {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let name = self.name();
-            let content = storage::get_content(&name).await.unwrap_or_default();
+            let content = storage::get_optional_content(&name)
+                .await?
+                .unwrap_or_default();
 
             let temp = tempfile::NamedTempFile::new()
-                .map_err(|e| crate::error::Error::Message(e.to_string()))?;
+                .map_err(|e| exn::Exn::new(crate::error::Error::from(e)))?;
             std::fs::write(temp.path(), content)
-                .map_err(|e| crate::error::Error::Message(e.to_string()))?;
+                .map_err(|e| exn::Exn::new(crate::error::Error::from(e)))?;
 
             let editor = std::env::var("EDITOR").unwrap_or(String::from("vi"));
             let status = std::process::Command::new(editor)
@@ -110,11 +103,14 @@ impl Container {
                 .or_raise(|| crate::error::Error::Message("Failed to launch editor".into()))?;
 
             if !status.success() {
-                std::process::exit(1);
+                exn::bail!(crate::error::Error::Message(format!(
+                    "Editor exited with status {}",
+                    status
+                )));
             }
 
             let new_content = std::fs::read_to_string(temp.path())
-                .map_err(|e| crate::error::Error::Message(e.to_string()))?;
+                .map_err(|e| exn::Exn::new(crate::error::Error::from(e)))?;
             storage::save_content(name, new_content).await?;
         }
         Ok(self)
@@ -135,28 +131,17 @@ impl Container {
     }
 
     pub fn bundles(&self) -> Vec<String> {
-        if let Some(r#box) = self.boxes.last() {
-            let bundles = &r#box.borrow().bundles;
-            if !bundles.is_empty() {
-                return bundles
-                    .iter()
-                    .map(|b| b.borrow().name.to_string())
-                    .collect();
-            };
-        };
-        vec![]
+        vec![self.bundle.to_string()]
     }
 
     fn name(&self) -> String {
-        let mut name: Vec<String> = self
-            .boxes
+        let delimiter = &Config::get().main.box_delimiter;
+        self.boxes
             .iter()
-            .map(|b| b.borrow().name.to_string())
-            .collect();
-        // The last part is the bundle name. In create_from_str we add exactly one bundle.
-        let bundle_name = self.bundles().pop().unwrap_or_default();
-        name.push(bundle_name);
-        name.join(&Config::get().main.box_delimiter)
+            .map(BoxName::as_str)
+            .chain(std::iter::once(self.bundle.as_str()))
+            .collect::<Vec<_>>()
+            .join(delimiter)
     }
 
     async fn copy_to_clipboard(self, ttl: u64) -> BazaR<()> {
@@ -184,7 +169,7 @@ pub async fn add(str: String, data: Option<String>) -> BazaR<()> {
 
 pub async fn generate(str: String) -> BazaR<()> {
     let password = Password::default();
-    add(str, Some(password.inner.to_string())).await
+    add(str, Some(password.expose().to_owned())).await
 }
 
 pub async fn read(str: String) -> BazaR<()> {
@@ -227,14 +212,14 @@ pub async fn copy_to_clipboard(str: String) -> BazaR<()> {
     Container::builder()
         .create_from_str(str)?
         .build()
-        .copy_to_clipboard(TTL_SECONDS)
+        .copy_to_clipboard(crate::TTL_SECONDS)
         .await?;
     Ok(())
 }
 
 pub async fn from_stdin(str: String) -> BazaR<()> {
     let mut input = String::new();
-    io::stdin()
+    std::io::stdin()
         .read_to_string(&mut input)
         .or_raise(|| crate::error::Error::Message("Failed to read from stdin".into()))?;
     add(str, Some(input)).await

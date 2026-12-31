@@ -28,27 +28,50 @@ impl<T> StorageBounds for T {}
 pub trait StorageBackend: StorageBounds {
     async fn is_initialized(&self) -> BazaR<bool>;
     async fn list_keys(&self) -> BazaR<Vec<String>>;
-    async fn get(&self, key: &str) -> BazaR<Vec<u8>>;
+    async fn get_optional(&self, key: &str) -> BazaR<Option<Vec<u8>>>;
     async fn set(&self, key: &str, value: Vec<u8>) -> BazaR<()>;
     async fn remove(&self, key: &str) -> BazaR<()>;
+
+    /// Replaces the entire contents in one logical operation.
+    ///
+    /// Backends should override this with a native transaction. The default
+    /// keeps third-party implementations working but is not atomic.
+    async fn replace_all(&self, data: Vec<(String, Vec<u8>)>) -> BazaR<()> {
+        let keys = self.list_keys().await?;
+        for key in keys {
+            self.remove(&key).await?;
+        }
+        for (key, value) in data {
+            self.set(&key, value).await?;
+        }
+        Ok(())
+    }
+
+    async fn get(&self, key: &str) -> BazaR<Vec<u8>> {
+        self.get_optional(key)
+            .await?
+            .ok_or_else(|| crate::error::Error::NotFound(key.to_owned()).into())
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn with_backend<F, Fut, R>(f: F) -> BazaR<R>
 where
     F: FnOnce(&'static dyn StorageBackend) -> Fut,
     Fut: std::future::Future<Output = BazaR<R>>,
 {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let backend = self::redb::Redb::instance()?;
-        f(backend).await
-    }
+    let backend: &'static dyn StorageBackend = self::redb::Redb::instance()?;
+    f(backend).await
+}
 
-    #[cfg(target_arch = "wasm32")]
-    {
-        let backend = self::web::WebStorage::instance().await?;
-        f(backend).await
-    }
+#[cfg(target_arch = "wasm32")]
+pub async fn with_backend<F, Fut, R>(f: F) -> BazaR<R>
+where
+    F: FnOnce(&self::web::WebStorage) -> Fut,
+    Fut: std::future::Future<Output = BazaR<R>>,
+{
+    let backend = self::web::WebStorage::new().await?;
+    f(&backend).await
 }
 
 pub fn initialize() -> BazaR<()> {
@@ -57,7 +80,7 @@ pub fn initialize() -> BazaR<()> {
     Ok(())
 }
 
-// --- Public Utility Functions (The new "API") ---
+// --- Public Utility Functions ---
 
 pub async fn is_initialized() -> BazaR<bool> {
     with_backend(|backend| backend.is_initialized()).await
@@ -71,12 +94,21 @@ pub async fn list_all_keys() -> BazaR<Vec<String>> {
         .collect())
 }
 
-pub async fn get_content(name: &str) -> BazaR<String> {
+pub async fn get_optional_content(name: &str) -> BazaR<Option<String>> {
     let key = crate::key()?;
-    let encrypted = with_backend(|backend| backend.get(name)).await?;
+    let Some(encrypted) = with_backend(|backend| backend.get_optional(name)).await? else {
+        return Ok(None);
+    };
     let plaintext = crate::decrypt_data(&encrypted, &key)?;
     String::from_utf8(plaintext)
+        .map(Some)
         .map_err(|_| crate::error::Error::Message("Failed to decode utf8".into()).into())
+}
+
+pub async fn get_content(name: &str) -> BazaR<String> {
+    get_optional_content(name)
+        .await?
+        .ok_or_else(|| crate::error::Error::NotFound(name.to_owned()).into())
 }
 
 pub async fn save_content(name: String, content: String) -> BazaR<()> {
@@ -105,7 +137,9 @@ pub async fn dump() -> BazaR<Vec<(String, Vec<u8>)>> {
         let keys = backend.list_keys().await?;
         let mut data = Vec::with_capacity(keys.len());
         for key in keys {
-            let value = backend.get(&key).await?;
+            let Some(value) = backend.get_optional(&key).await? else {
+                continue;
+            };
             data.push((key, value));
         }
         Ok(data)
@@ -114,23 +148,31 @@ pub async fn dump() -> BazaR<Vec<(String, Vec<u8>)>> {
 }
 
 pub async fn restore(data: Vec<(String, Vec<u8>)>) -> BazaR<()> {
-    with_backend(|backend| async move {
-        // Clear existing data
-        let keys = backend.list_keys().await?;
-        for key in keys {
-            backend.remove(&key).await?;
-        }
-
-        // Restore new data
-        for (key, value) in data {
-            backend.set(&key, value).await?;
-        }
-        Ok(())
-    })
-    .await
+    // Replacing the whole table through the backend keeps the operation
+    // transactional (single Redb write transaction / IndexedDB transaction).
+    with_backend(|backend| backend.replace_all(data)).await
 }
 
-// storage.rs
+/// Distinguishes a wrong passphrase from storage or database failures.
+pub(crate) enum SecretReadError {
+    InvalidPassphrase,
+    Other(exn::Exn<crate::error::Error>),
+}
+
+/// Reads and decrypts a secret with a typed authentication failure.
+pub(crate) async fn read_secret(name: &str) -> Result<String, SecretReadError> {
+    let key = crate::key().map_err(SecretReadError::Other)?;
+    let encrypted = with_backend(|backend| backend.get(name))
+        .await
+        .map_err(SecretReadError::Other)?;
+    let plaintext =
+        crate::decrypt_data(&encrypted, &key).map_err(|_| SecretReadError::InvalidPassphrase)?;
+    String::from_utf8(plaintext).map_err(|_| {
+        SecretReadError::Other(
+            crate::error::Error::Message("Failed to decode utf8".into()).into(),
+        )
+    })
+}
 
 pub async fn search(pattern: String) -> BazaR<()> {
     let keys = list_all_keys().await?;
@@ -170,15 +212,13 @@ pub async fn copy_to_clipboard(name: String, ttl: u64) -> BazaR<()> {
     );
 
     std::thread::sleep(std::time::Duration::from_secs(ttl));
-    let _ = clipboard.set_text("".to_string());
+    let _ = clipboard.set_text(String::new());
     Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
 pub async fn copy_to_clipboard(_name: String, _ttl: u64) -> BazaR<()> {
-    // In WASM, clipboard management is usually handled by the UI (web-sys)
-    // because of security restrictions (must be triggered by user gesture).
-    // So we just return the content or an error.
+    // Clipboard access in the browser must be triggered by a user gesture.
     Err(crate::error::Error::Message("Use browser APIs directly for clipboard".into()).into())
 }
 

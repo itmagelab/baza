@@ -5,6 +5,24 @@ pub enum Error {
     #[error("{0}")]
     Message(String),
 
+    #[error("No such key: {0}")]
+    NotFound(String),
+
+    #[error("Invalid passphrase")]
+    InvalidPassphrase,
+
+    #[error("Vault is locked. Use '--passphrase' or 'BAZA_PASSPHRASE' env var")]
+    VaultLocked,
+
+    #[error("TOTP code required (ID: {0})")]
+    TotpRequired(String),
+
+    #[error("Invalid TOTP code (ID: {0})")]
+    InvalidTotp(String),
+
+    #[error("Failed to lock key mutex: {0}")]
+    SessionKeyPoisoned(String),
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 

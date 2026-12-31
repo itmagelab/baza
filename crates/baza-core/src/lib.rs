@@ -19,11 +19,14 @@ use std::fs;
 use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io;
-use std::ops::Not;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use tracing::instrument;
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
+#[cfg(target_arch = "wasm32")]
+use crate::storage::StorageBackend as _;
 
 pub mod r#box;
 pub mod bundle;
@@ -45,12 +48,20 @@ pub const PASSWORD_DEFAULT_LEN: usize = 12;
 pub const DEFAULT_AUTHOR: &str = "Baza";
 pub const TOTP_UUID_KEY: &str = "__baza__::auth::totp::uuid";
 pub static CONFIG: OnceLock<Config> = OnceLock::new();
-static SESSION_KEY: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+static SESSION_KEY: OnceLock<Mutex<Option<Zeroizing<Vec<u8>>>>> = OnceLock::new();
 pub type BazaR<T> = Result<T, exn::Exn<error::Error>>;
 
 pub fn is_system_key(key: &str) -> bool {
     let prefix = format!("{}{}", SYSTEM_BOX, Config::get().main.box_delimiter);
     key.starts_with(&prefix)
+}
+
+/// System keys stored as raw metadata rather than AES-GCM ciphertext.
+///
+/// Every other system key (including the TOTP secret) is encrypted with the
+/// master key and must be re-encrypted during passphrase migration.
+pub fn is_raw_system_key(key: &str) -> bool {
+    key == SALT_KEY || key == TOTP_UUID_KEY
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -168,7 +179,7 @@ impl Config {
 }
 
 pub struct Password {
-    pub inner: std::sync::Arc<str>,
+    pub inner: Zeroizing<String>,
 }
 
 impl Default for Password {
@@ -180,30 +191,41 @@ impl Default for Password {
 impl Password {
     pub fn new(s: &str) -> Self {
         Self {
-            inner: Arc::from(s),
+            inner: Zeroizing::new(s.to_owned()),
         }
     }
 
     pub fn generate(length: usize, no_latters: bool, no_numbers: bool, no_symbols: bool) -> Self {
-        let latters = "abcdefghijklmnopqrstuvwxyz\
-                         ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let letters = "abcdefghijklmnopqrstuvwxyz\
+                       ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         let numbers = "0123456789";
         let symbols = "!@#$%^&*()_-+=<>?";
 
-        let mut charset: String = Default::default();
+        let mut charset = String::new();
+        if !no_latters {
+            charset.push_str(letters);
+        }
+        if !no_numbers {
+            charset.push_str(numbers);
+        }
+        if !no_symbols {
+            charset.push_str(symbols);
+        }
 
-        no_latters.not().then(|| charset.push_str(latters));
-        no_numbers.not().then(|| charset.push_str(numbers));
-        no_symbols.not().then(|| charset.push_str(symbols));
+        if length == 0 || charset.is_empty() {
+            return Self::new("");
+        }
 
+        let chars: Vec<char> = charset.chars().collect();
         let mut rng = rand::rng();
         let password: String = (0..length)
-            .map(|_| {
-                let idx = rng.random_range(0..charset.len());
-                charset.chars().nth(idx).unwrap_or('a')
-            })
+            .map(|_| chars[rng.random_range(0..chars.len())])
             .collect();
         Self::new(&password)
+    }
+
+    pub fn expose(&self) -> &str {
+        self.inner.as_str()
     }
 
     pub fn as_str(&self) -> String {
@@ -219,24 +241,30 @@ pub fn lock() -> BazaR<()> {
 }
 
 pub fn set_session_key(key: Option<Vec<u8>>) -> BazaR<()> {
-    let mutex = SESSION_KEY.get_or_init(|| std::sync::Mutex::new(None));
-    let mut guard = mutex
-        .lock()
-        .map_err(|_| crate::error::Error::Message("Failed to lock key mutex".into()))?;
-    *guard = key;
+    let mutex = SESSION_KEY.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().map_err(|_| {
+        error::Error::SessionKeyPoisoned("unable to acquire key mutex".into())
+    })?;
+    // Assigning replaces the previous `Zeroizing` value, which wipes it on drop.
+    *guard = key.map(Zeroizing::new);
     Ok(())
 }
 
-/// Returns the stored KDF salt, if the database has one.
+/// Returns the stored KDF salt, if the database has one and storage is healthy.
+///
+/// Kept for API compatibility. Internal callers use [`stored_salt`], which
+/// propagates storage errors instead of silently treating them as "no salt".
 pub async fn get_stored_salt() -> Option<Vec<u8>> {
-    storage::with_backend(|backend| backend.get(crate::SALT_KEY))
-        .await
-        .ok()
+    stored_salt().await.ok().flatten()
+}
+
+async fn stored_salt() -> BazaR<Option<Vec<u8>>> {
+    storage::with_backend(|backend| backend.get_optional(crate::SALT_KEY)).await
 }
 
 /// Returns the stored KDF salt, generating and persisting a new one if absent.
 async fn ensure_salt() -> BazaR<Vec<u8>> {
-    if let Some(salt) = get_stored_salt().await {
+    if let Some(salt) = stored_salt().await? {
         return Ok(salt);
     }
     let mut salt = [0u8; 16];
@@ -248,15 +276,17 @@ async fn ensure_salt() -> BazaR<Vec<u8>> {
 }
 
 /// Derives the master key with Argon2id when a salt is stored,
-/// falling back to the legacy SHA-256 derivation otherwise.
-async fn resolve_key_bytes(passphrase: &str) -> BazaR<Vec<u8>> {
-    match get_stored_salt().await {
-        Some(salt) => Ok(crate::utils::derive_key_argon2(passphrase, &salt)?.to_vec()),
+/// falling back to the legacy SHA-256 derivation only when no salt exists.
+async fn resolve_key_bytes(passphrase: &str) -> BazaR<Zeroizing<Vec<u8>>> {
+    match stored_salt().await? {
+        Some(salt) => Ok(Zeroizing::new(
+            crate::utils::derive_key_argon2(passphrase, &salt)?.to_vec(),
+        )),
         None => {
             tracing::warn!(
                 "Weak security: salt not found, falling back to SHA256 key derivation. Please migrate your database."
             );
-            Ok(as_hash(passphrase).to_vec())
+            Ok(Zeroizing::new(as_hash(passphrase).to_vec()))
         }
     }
 }
@@ -266,86 +296,68 @@ pub async fn unlock(passphrase: String, totp_code: Option<String>) -> BazaR<()> 
     let key_bytes = resolve_key_bytes(passphrase.trim()).await?;
 
     // Temporarily unlock by setting the SESSION_KEY so we can read the database
-    set_session_key(Some(key_bytes))?;
+    set_session_key(Some(key_bytes.as_slice().to_vec()))?;
 
     if !initialized {
         return Ok(());
     }
 
-    // Determine if TOTP is enabled.
-    let keys = match storage::with_backend(|backend| backend.list_keys()).await {
-        Ok(k) => k,
-        Err(e) => {
-            let _ = lock();
-            return Err(e);
-        }
-    };
-
-    let has_totp = keys.contains(&TOTP_KEY.to_string());
-
-    if has_totp {
-        let secret_res = storage::get_content(TOTP_KEY).await;
-        let secret_base32 = match secret_res {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = lock();
-                if e.to_string().contains("aes") || e.to_string().contains("decrypt") {
-                    exn::bail!(crate::error::Error::Message("Invalid passphrase".into()));
-                } else {
-                    return Err(e);
-                }
-            }
-        };
-
-        let code = match totp_code {
-            Some(c) => c,
-            None => {
-                let uuid = storage::get_raw(TOTP_UUID_KEY.to_string())
-                    .await
-                    .unwrap_or_else(|_| "default".to_string());
-                let _ = lock();
-                exn::bail!(crate::error::Error::Message(format!(
-                    "TOTP code required (ID: {})",
-                    uuid
-                )));
-            }
-        };
-
-        let is_valid = match totp::verify_code(&secret_base32, &code) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = lock();
-                return Err(e);
-            }
-        };
-
-        if !is_valid {
-            let uuid = storage::get_raw(TOTP_UUID_KEY.to_string())
-                .await
-                .unwrap_or_else(|_| "default".to_string());
-            let _ = lock();
-            exn::bail!(crate::error::Error::Message(format!(
-                "Invalid TOTP code (ID: {})",
-                uuid
-            )));
-        }
+    let result = verify_totp(totp_code).await;
+    if result.is_err() {
+        let _ = lock();
+        return result;
     }
 
     tracing::debug!("Vault unlocked");
     Ok(())
 }
 
-pub(crate) fn key() -> BazaR<Vec<u8>> {
-    let mutex = SESSION_KEY.get_or_init(|| std::sync::Mutex::new(None));
-    let guard = mutex
-        .lock()
-        .map_err(|_| crate::error::Error::Message("Failed to lock key mutex".into()))?;
+async fn totp_uuid_or_default() -> String {
+    match storage::get_raw(TOTP_UUID_KEY.to_string()).await {
+        Ok(uuid) => uuid,
+        Err(_) => "default".to_string(),
+    }
+}
+
+async fn verify_totp(totp_code: Option<String>) -> BazaR<()> {
+    let keys = storage::with_backend(|backend| backend.list_keys()).await?;
+    if !keys.iter().any(|key| key == TOTP_KEY) {
+        return Ok(());
+    }
+
+    let secret_base32 = match storage::read_secret(TOTP_KEY).await {
+        Ok(secret) => secret,
+        Err(storage::SecretReadError::InvalidPassphrase) => {
+            exn::bail!(error::Error::InvalidPassphrase);
+        }
+        Err(storage::SecretReadError::Other(err)) => return Err(err),
+    };
+
+    let code = match totp_code {
+        Some(code) => code,
+        None => {
+            let uuid = totp_uuid_or_default().await;
+            exn::bail!(error::Error::TotpRequired(uuid));
+        }
+    };
+
+    if !totp::verify_code(&secret_base32, &code)? {
+        let uuid = totp_uuid_or_default().await;
+        exn::bail!(error::Error::InvalidTotp(uuid));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn key() -> BazaR<Zeroizing<Vec<u8>>> {
+    let mutex = SESSION_KEY.get_or_init(|| Mutex::new(None));
+    let guard = mutex.lock().map_err(|_| {
+        error::Error::SessionKeyPoisoned("unable to acquire key mutex".into())
+    })?;
 
     match &*guard {
-        Some(k) => Ok(k.clone()),
-        None => exn::bail!(crate::error::Error::Message(
-            "Vault is locked. Use '--passphrase' or 'BAZA_PASSPHRASE' env var".into()
-        )),
+        Some(key) => Ok(key.clone()),
+        None => exn::bail!(error::Error::VaultLocked),
     }
 }
 
@@ -360,15 +372,15 @@ pub async fn migrate(passphrase: String) -> BazaR<()> {
     }
 
     // Check if we are already using Argon2
-    if get_stored_salt().await.is_some() {
+    if stored_salt().await?.is_some() {
         exn::bail!(error::Error::Message(
             "Database is already migrated to Argon2".into()
         ));
     }
 
     let passphrase = passphrase.trim();
-    let key_bytes_old = as_hash(passphrase).to_vec();
-    set_session_key(Some(key_bytes_old.clone()))?;
+    let key_bytes_old = Zeroizing::new(as_hash(passphrase).to_vec());
+    set_session_key(Some(key_bytes_old.to_vec()))?;
 
     let result = migrate_inner(passphrase, &key_bytes_old).await;
     if result.is_err() {
@@ -383,7 +395,8 @@ async fn migrate_inner(passphrase: &str, key_bytes_old: &[u8]) -> BazaR<()> {
 
     let mut salt = [0u8; 16];
     rand::rng().fill(&mut salt);
-    let key_bytes_new = crate::utils::derive_key_argon2(passphrase, &salt)?.to_vec();
+    let key_bytes_new =
+        Zeroizing::new(crate::utils::derive_key_argon2(passphrase, &salt)?.to_vec());
 
     let mut migrated_data = reencrypt_dump(dump_data, key_bytes_old, &key_bytes_new)?;
 
@@ -392,7 +405,7 @@ async fn migrate_inner(passphrase: &str, key_bytes_old: &[u8]) -> BazaR<()> {
 
     storage::restore(migrated_data).await?;
 
-    set_session_key(Some(key_bytes_new))?;
+    set_session_key(Some(key_bytes_new.to_vec()))?;
 
     Ok(())
 }
@@ -404,7 +417,9 @@ fn reencrypt_dump(
 ) -> BazaR<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::with_capacity(dump.len() + 1);
     for (key, encrypted_val) in dump {
-        if crate::is_system_key(&key) {
+        // Only raw metadata is copied verbatim. The TOTP secret is a system
+        // key, but it is encrypted with the master key and must be rotated.
+        if crate::is_raw_system_key(&key) {
             out.push((key, encrypted_val));
             continue;
         }

@@ -1,46 +1,22 @@
-use crate::{r#box, BazaR, Config};
-use core::fmt;
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::fmt;
 use std::sync::Arc;
 
-use self::r#box::BoxRef;
+/// The final path segment of a [`crate::container::Container`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct BundleName(Arc<str>);
 
-pub(crate) type BundleRef = Rc<RefCell<Bundle>>;
+impl BundleName {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(Arc::from(name.into()))
+    }
 
-#[derive(Debug)]
-pub(crate) struct Bundle {
-    pub(crate) name: Arc<str>,
-    #[cfg(target_arch = "wasm32")]
-    #[allow(dead_code)]
-    pub(crate) data: RefCell<Vec<u8>>,
-    pub(crate) parent: Option<BoxRef>,
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-impl fmt::Display for Bundle {
+impl fmt::Display for BundleName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.ptr().join(&Config::get().main.box_delimiter))
-    }
-}
-
-impl Bundle {
-    pub(crate) fn new(name: String) -> BazaR<Self> {
-        Ok(Self {
-            name: name.into(),
-            #[cfg(target_arch = "wasm32")]
-            data: RefCell::new(vec![]),
-            parent: None,
-        })
-    }
-
-    pub(crate) fn ptr(&self) -> Vec<String> {
-        let mut pointer = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.borrow().ptr())
-            .unwrap_or_default();
-        pointer.push(self.name.to_string());
-
-        pointer
+        f.write_str(&self.0)
     }
 }
