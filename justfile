@@ -9,7 +9,7 @@ bump version="":
     else
         NEXT=$(git-cliff --bump --unreleased -o /dev/stdout 2>/dev/null | grep -m1 '^## ' | sed -E 's/^## \[([^]]+)\].*/\1/')
     fi
-    CURRENT=$(cargo metadata --no-deps --format-version 1 | jq -r '.workspace_packages[0].version' 2>/dev/null \
+    CURRENT=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "baza") | .version' 2>/dev/null \
         || grep -m1 '^version' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
     if [ "$NEXT" = "$CURRENT" ]; then
         echo "Version is already $CURRENT — nothing to bump" >&2
@@ -18,6 +18,7 @@ bump version="":
     echo "Bumping $CURRENT -> $NEXT"
     git-cliff --bump -o CHANGELOG.md
     sed -i '' -E "s/^version = \"$CURRENT\"/version = \"$NEXT\"/" Cargo.toml
+    sed -i '' -E "s/(baza_core = .*version = \")$CURRENT(\")/\1$NEXT\2/" Cargo.toml
     cargo update -w --offline
     git add CHANGELOG.md Cargo.toml Cargo.lock
     git commit -m "chore(release): prepare for v$NEXT"
