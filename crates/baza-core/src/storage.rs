@@ -11,7 +11,7 @@ use exn::ResultExt;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn storage_dir(dir: &'static str) -> std::path::PathBuf {
-    std::path::PathBuf::from(format!("{}/data/{}", &Config::get().main.datadir, dir))
+    std::path::PathBuf::from(format!("{}/data/{}", Config::get().main.datadir, dir))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -171,9 +171,7 @@ pub(crate) async fn read_secret(name: &str) -> Result<String, SecretReadError> {
     let plaintext =
         crate::decrypt_data(&encrypted, &key).map_err(|_| SecretReadError::InvalidPassphrase)?;
     String::from_utf8(plaintext).map_err(|_| {
-        SecretReadError::Other(
-            crate::error::Error::Message("Failed to decode utf8".into()).into(),
-        )
+        SecretReadError::Other(crate::error::Error::Message("Failed to decode utf8".into()).into())
     })
 }
 

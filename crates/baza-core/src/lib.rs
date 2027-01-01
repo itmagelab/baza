@@ -6,19 +6,10 @@
 use crate::prelude::*;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-#[cfg(not(target_arch = "wasm32"))]
-use core::str;
 use exn::ResultExt;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-#[cfg(target_arch = "wasm32")]
 use std::fs;
-#[cfg(not(target_arch = "wasm32"))]
-use std::fs;
-#[cfg(target_arch = "wasm32")]
-use std::io;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use tracing::instrument;
@@ -34,6 +25,7 @@ pub mod container;
 pub mod dump;
 pub mod error;
 pub mod prelude;
+pub mod qr;
 #[cfg(all(not(target_arch = "wasm32"), feature = "s3"))]
 pub mod s3;
 pub mod storage;
@@ -195,14 +187,14 @@ impl Password {
         }
     }
 
-    pub fn generate(length: usize, no_latters: bool, no_numbers: bool, no_symbols: bool) -> Self {
+    pub fn generate(length: usize, no_letters: bool, no_numbers: bool, no_symbols: bool) -> Self {
         let letters = "abcdefghijklmnopqrstuvwxyz\
                        ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         let numbers = "0123456789";
         let symbols = "!@#$%^&*()_-+=<>?";
 
         let mut charset = String::new();
-        if !no_latters {
+        if !no_letters {
             charset.push_str(letters);
         }
         if !no_numbers {
@@ -242,9 +234,9 @@ pub fn lock() -> BazaR<()> {
 
 pub fn set_session_key(key: Option<Vec<u8>>) -> BazaR<()> {
     let mutex = SESSION_KEY.get_or_init(|| Mutex::new(None));
-    let mut guard = mutex.lock().map_err(|_| {
-        error::Error::SessionKeyPoisoned("unable to acquire key mutex".into())
-    })?;
+    let mut guard = mutex
+        .lock()
+        .map_err(|_| error::Error::SessionKeyPoisoned("unable to acquire key mutex".into()))?;
     // Assigning replaces the previous `Zeroizing` value, which wipes it on drop.
     *guard = key.map(Zeroizing::new);
     Ok(())
@@ -351,9 +343,9 @@ async fn verify_totp(totp_code: Option<String>) -> BazaR<()> {
 
 pub(crate) fn key() -> BazaR<Zeroizing<Vec<u8>>> {
     let mutex = SESSION_KEY.get_or_init(|| Mutex::new(None));
-    let guard = mutex.lock().map_err(|_| {
-        error::Error::SessionKeyPoisoned("unable to acquire key mutex".into())
-    })?;
+    let guard = mutex
+        .lock()
+        .map_err(|_| error::Error::SessionKeyPoisoned("unable to acquire key mutex".into()))?;
 
     match &*guard {
         Some(key) => Ok(key.clone()),
@@ -498,5 +490,3 @@ pub(crate) fn decrypt_data(ciphertext: &[u8], key: &[u8]) -> BazaR<Vec<u8>> {
         .decrypt(nonce, actual_ciphertext)
         .map_err(|e| exn::Exn::new(e.into()))
 }
-
-pub mod qr;

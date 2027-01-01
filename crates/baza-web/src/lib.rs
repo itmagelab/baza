@@ -503,14 +503,17 @@ pub fn app() -> Html {
                             return;
                         }
 
-                        match qrcodegen::QrCode::encode_text(&first_line, qrcodegen::QrCodeEcc::Low) {
+                        match qrcodegen::QrCode::encode_text(&first_line, qrcodegen::QrCodeEcc::Low)
+                        {
                             Ok(qr) => {
                                 let size = qr.size();
                                 let mut svg = String::new();
                                 svg.push_str(&format!(
                                     "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" viewBox=\"0 0 {0} {0}\" stroke=\"none\">\n", size + 8
                                 ));
-                                svg.push_str("\t<rect width=\"100%\" height=\"100%\" fill=\"#FFFFFF\"/>\n");
+                                svg.push_str(
+                                    "\t<rect width=\"100%\" height=\"100%\" fill=\"#FFFFFF\"/>\n",
+                                );
                                 svg.push_str("\t<path d=\"");
                                 for y in 0..size {
                                     for x in 0..size {
@@ -521,7 +524,8 @@ pub fn app() -> Html {
                                 }
                                 svg.push_str("\" fill=\"#000000\"/>\n</svg>\n");
                                 use base64::Engine;
-                                let svg_base64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
+                                let svg_base64 = base64::engine::general_purpose::STANDARD
+                                    .encode(svg.as_bytes());
                                 qr_code_to_show.set(Some((name, svg_base64)));
                             }
                             Err(_) => {

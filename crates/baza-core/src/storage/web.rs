@@ -50,10 +50,7 @@ impl StorageBackend for WebStorage {
 
         let store = transaction.store(STORE_NAME).map_err(web_error)?;
 
-        let keys = store
-            .get_all_keys(None, Some(1))
-            .await
-            .map_err(web_error)?;
+        let keys = store.get_all_keys(None, Some(1)).await.map_err(web_error)?;
 
         Ok(!keys.is_empty())
     }
@@ -66,15 +63,9 @@ impl StorageBackend for WebStorage {
 
         let store = transaction.store(STORE_NAME).map_err(web_error)?;
 
-        let keys = store
-            .get_all_keys(None, None)
-            .await
-            .map_err(web_error)?;
+        let keys = store.get_all_keys(None, None).await.map_err(web_error)?;
 
-        Ok(keys
-            .into_iter()
-            .filter_map(|key| key.as_string())
-            .collect())
+        Ok(keys.into_iter().filter_map(|key| key.as_string()).collect())
     }
 
     async fn get_optional(&self, key: &str) -> BazaR<Option<Vec<u8>>> {

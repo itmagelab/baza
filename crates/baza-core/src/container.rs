@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io::Read;
 
 use exn::ResultExt;
 
