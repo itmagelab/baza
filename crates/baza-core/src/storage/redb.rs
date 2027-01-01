@@ -22,8 +22,7 @@ fn db_error(error: impl Into<Error>) -> exn::Exn<Error> {
 
 impl Redb {
     fn new() -> BazaR<Self> {
-        let folder =
-            PathBuf::from(format!("{}/data/{}", &Config::get().main.datadir, DIR));
+        let folder = PathBuf::from(format!("{}/data/{}", Config::get().main.datadir, DIR));
         std::fs::create_dir_all(&folder).map_err(db_error)?;
         Ok(Self {
             path: folder.join("db.redb"),
@@ -64,6 +63,10 @@ impl Redb {
         // Drop the cached handle before removing the file, otherwise a stale
         // descriptor would keep pointing at the old database.
         *self.lock_db()? = None;
+
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(db_error)?;
+        }
 
         if self.path.exists() {
             std::fs::remove_file(&self.path).map_err(db_error)?;
@@ -109,10 +112,7 @@ impl StorageBackend for Redb {
         self.with_db(|db| {
             let read_txn = db.begin_read().map_err(db_error)?;
             let table = read_txn.open_table(TABLE).map_err(db_error)?;
-            Ok(table
-                .get(key)
-                .map_err(db_error)?
-                .map(|value| value.value()))
+            Ok(table.get(key).map_err(db_error)?.map(|value| value.value()))
         })
     }
 

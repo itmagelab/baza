@@ -1,8 +1,6 @@
 use baza_core::storage::{get_content, initialize, save_content, with_backend};
 use baza_core::utils::as_hash;
-use baza_core::{
-    get_stored_salt, init, lock, migrate, set_session_key, unlock, SALT_KEY,
-};
+use baza_core::{get_stored_salt, init, lock, migrate, set_session_key, unlock, SALT_KEY};
 use baza_tests::{setup_test_env, TEST_MUTEX};
 
 #[test]

@@ -24,16 +24,10 @@ fn migrate_reencrypts_totp_secret_and_keeps_existing_vault_readable() {
 
         // The vault now requires TOTP and the re-encrypted secret must decrypt.
         assert!(unlock("legacy-password".into(), None).await.is_err());
-        let code = totp::get_totp(&secret)
-            .unwrap()
-            .generate_current()
-            .unwrap();
+        let code = totp::get_totp(&secret).unwrap().generate_current().unwrap();
         unlock("legacy-password".into(), Some(code))
             .await
             .expect("Unlock with TOTP failed after migration");
-        assert_eq!(
-            storage::get_content("box::bundle").await.unwrap(),
-            "secret"
-        );
+        assert_eq!(storage::get_content("box::bundle").await.unwrap(), "secret");
     });
 }
