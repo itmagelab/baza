@@ -1,140 +1,171 @@
-use exn::ResultExt;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use crate::{storage::StorageBackend, BazaR, Config};
+use async_trait::async_trait;
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+
+use crate::error::Error;
+use crate::storage::StorageBackend;
+use crate::{BazaR, Config};
 
 const DIR: &str = "redb";
 const TABLE: TableDefinition<&str, Vec<u8>> = TableDefinition::new("passwords");
 
 pub struct Redb {
-    path: String,
+    path: PathBuf,
+    db: Mutex<Option<Database>>,
+}
+
+fn db_error(error: impl Into<Error>) -> exn::Exn<Error> {
+    exn::Exn::new(error.into())
 }
 
 impl Redb {
-    pub(crate) fn instance() -> BazaR<&'static dyn StorageBackend> {
-        static INSTANCE: OnceLock<Redb> = OnceLock::new();
-        Ok(INSTANCE.get_or_init(|| Self::new().expect("Failed to initialize Redb storage")))
+    fn new() -> BazaR<Self> {
+        let folder = PathBuf::from(format!("{}/data/{}", Config::get().main.datadir, DIR));
+        std::fs::create_dir_all(&folder).map_err(db_error)?;
+        Ok(Self {
+            path: folder.join("db.redb"),
+            db: Mutex::new(None),
+        })
     }
 
-    pub fn new() -> BazaR<Self> {
-        let folder =
-            std::path::PathBuf::from(format!("{}/data/{}", &Config::get().main.datadir, DIR));
-        std::fs::create_dir_all(&folder).map_err(|e| exn::Exn::new(e.into()))?;
-        let path = format!("{}/db.redb", folder.to_string_lossy());
-        Ok(Self { path })
+    pub(crate) fn instance() -> BazaR<&'static Self> {
+        if let Some(instance) = INSTANCE.get() {
+            return Ok(instance);
+        }
+        let instance = Self::new()?;
+        let _ = INSTANCE.set(instance);
+        INSTANCE
+            .get()
+            .ok_or_else(|| db_error(Error::Message("Redb instance unavailable".into())))
     }
 
-    fn db(&self) -> BazaR<Database> {
-        Database::open(&self.path).map_err(|e| exn::Exn::new(e.into()))
+    fn lock_db(&self) -> BazaR<MutexGuard<'_, Option<Database>>> {
+        self.db
+            .lock()
+            .map_err(|e| db_error(Error::Message(format!("Redb mutex poisoned: {e}"))))
+    }
+
+    fn with_db<R>(&self, f: impl FnOnce(&Database) -> BazaR<R>) -> BazaR<R> {
+        let mut guard = self.lock_db()?;
+        if guard.is_none() {
+            let db = Database::open(&self.path).map_err(db_error)?;
+            *guard = Some(db);
+        }
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| db_error(Error::Message("Redb database is not open".into())))?;
+        f(db)
+    }
+
+    fn recreate(&self) -> BazaR<()> {
+        // Drop the cached handle before removing the file, otherwise a stale
+        // descriptor would keep pointing at the old database.
+        *self.lock_db()? = None;
+
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(db_error)?;
+        }
+
+        if self.path.exists() {
+            std::fs::remove_file(&self.path).map_err(db_error)?;
+        }
+
+        let db = Database::create(&self.path).map_err(db_error)?;
+        let write_txn = db.begin_write().map_err(db_error)?;
+        {
+            let _table = write_txn.open_table(TABLE).map_err(db_error)?;
+        }
+        write_txn.commit().map_err(db_error)?;
+
+        *self.lock_db()? = Some(db);
+        Ok(())
     }
 }
 
 pub fn initialize() -> BazaR<()> {
-    let folder = std::path::PathBuf::from(format!("{}/data/{}", &Config::get().main.datadir, DIR));
-    std::fs::create_dir_all(&folder).map_err(|e| exn::Exn::new(e.into()))?;
-    let path = format!("{}/db.redb", folder.to_string_lossy());
-    if std::path::Path::new(&path).exists() {
-        std::fs::remove_file(&path).map_err(|e| exn::Exn::new(e.into()))?;
-    }
-    let db = Database::create(path).map_err(|e| exn::Exn::new(e.into()))?;
-    let write_txn = db.begin_write().or_raise(|| {
-        crate::error::Error::Message("Failed to begin write transaction for initialization".into())
-    })?;
-    {
-        let _ = write_txn
-            .open_table(TABLE)
-            .or_raise(|| crate::error::Error::Message("Failed to create passwords table".into()))?;
-    }
-    write_txn.commit().or_raise(|| {
-        crate::error::Error::Message("Failed to commit initialization transaction".into())
-    })?;
-    Ok(())
+    Redb::instance()?.recreate()
 }
-
-use async_trait::async_trait;
 
 #[async_trait(?Send)]
 impl StorageBackend for Redb {
     async fn is_initialized(&self) -> BazaR<bool> {
-        Ok(std::path::Path::new(&self.path).exists())
+        Ok(Path::new(&self.path).exists())
     }
 
     async fn list_keys(&self) -> BazaR<Vec<String>> {
-        let db = self.db()?;
-        let read_txn = db
-            .begin_read()
-            .or_raise(|| crate::error::Error::Message("Failed to begin read transaction".into()))?;
-        let table = read_txn
-            .open_table(TABLE)
-            .or_raise(|| crate::error::Error::Message("Failed to open table".into()))?;
+        self.with_db(|db| {
+            let read_txn = db.begin_read().map_err(db_error)?;
+            let table = read_txn.open_table(TABLE).map_err(db_error)?;
 
-        let mut keys = Vec::new();
-        for result in table
-            .iter()
-            .or_raise(|| crate::error::Error::Message("Failed to iterate over table".into()))?
-        {
-            let (key, _): (redb::AccessGuard<&str>, redb::AccessGuard<Vec<u8>>) =
-                result.or_raise(|| {
-                    crate::error::Error::Message("Failed to read entry from table".into())
-                })?;
-            keys.push(key.value().to_string());
-        }
-        Ok(keys)
+            let mut keys = Vec::new();
+            for result in table.iter().map_err(db_error)? {
+                let (key, _) = result.map_err(db_error)?;
+                keys.push(key.value().to_string());
+            }
+            Ok(keys)
+        })
     }
 
-    async fn get(&self, key: &str) -> BazaR<Vec<u8>> {
-        let db = self.db()?;
-        let read_txn = db
-            .begin_read()
-            .or_raise(|| crate::error::Error::Message("Failed to begin read transaction".into()))?;
-        let table = read_txn
-            .open_table(TABLE)
-            .or_raise(|| crate::error::Error::Message("Failed to open table".into()))?;
-
-        let data = table
-            .get(key)
-            .or_raise(|| crate::error::Error::Message("Failed to get value from table".into()))?
-            .ok_or(crate::error::Error::Message("No such key".into()))?
-            .value();
-        Ok(data)
+    async fn get_optional(&self, key: &str) -> BazaR<Option<Vec<u8>>> {
+        self.with_db(|db| {
+            let read_txn = db.begin_read().map_err(db_error)?;
+            let table = read_txn.open_table(TABLE).map_err(db_error)?;
+            Ok(table.get(key).map_err(db_error)?.map(|value| value.value()))
+        })
     }
 
     async fn set(&self, key: &str, value: Vec<u8>) -> BazaR<()> {
-        let db = self.db()?;
-        let write_txn = db.begin_write().or_raise(|| {
-            crate::error::Error::Message("Failed to begin write transaction".into())
-        })?;
-        {
-            let mut table = write_txn
-                .open_table(TABLE)
-                .or_raise(|| crate::error::Error::Message("Failed to open table".into()))?;
-            table
-                .insert(key, value)
-                .or_raise(|| crate::error::Error::Message("Failed to insert into table".into()))?;
-        }
-        write_txn
-            .commit()
-            .or_raise(|| crate::error::Error::Message("Failed to commit transaction".into()))?;
-        Ok(())
+        self.with_db(|db| {
+            let write_txn = db.begin_write().map_err(db_error)?;
+            {
+                let mut table = write_txn.open_table(TABLE).map_err(db_error)?;
+                table.insert(key, value).map_err(db_error)?;
+            }
+            write_txn.commit().map_err(db_error)?;
+            Ok(())
+        })
     }
 
     async fn remove(&self, key: &str) -> BazaR<()> {
-        let db = self.db()?;
-        let write_txn = db.begin_write().or_raise(|| {
-            crate::error::Error::Message("Failed to begin delete transaction".into())
-        })?;
-        {
-            let mut table = write_txn.open_table(TABLE).or_raise(|| {
-                crate::error::Error::Message("Failed to open table for deletion".into())
-            })?;
-            table.remove(key).or_raise(|| {
-                crate::error::Error::Message("Failed to remove key from table".into())
-            })?;
-        }
-        write_txn.commit().or_raise(|| {
-            crate::error::Error::Message("Failed to commit delete transaction".into())
-        })?;
-        Ok(())
+        self.with_db(|db| {
+            let write_txn = db.begin_write().map_err(db_error)?;
+            {
+                let mut table = write_txn.open_table(TABLE).map_err(db_error)?;
+                table.remove(key).map_err(db_error)?;
+            }
+            write_txn.commit().map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    async fn replace_all(&self, data: Vec<(String, Vec<u8>)>) -> BazaR<()> {
+        self.with_db(|db| {
+            let write_txn = db.begin_write().map_err(db_error)?;
+            {
+                let mut table = write_txn.open_table(TABLE).map_err(db_error)?;
+
+                let keys = {
+                    let mut keys = Vec::new();
+                    for result in table.iter().map_err(db_error)? {
+                        let (key, _) = result.map_err(db_error)?;
+                        keys.push(key.value().to_string());
+                    }
+                    keys
+                };
+
+                for key in keys {
+                    table.remove(key.as_str()).map_err(db_error)?;
+                }
+                for (key, value) in data {
+                    table.insert(key.as_str(), value).map_err(db_error)?;
+                }
+            }
+            write_txn.commit().map_err(db_error)?;
+            Ok(())
+        })
     }
 }
+
+static INSTANCE: OnceLock<Redb> = OnceLock::new();

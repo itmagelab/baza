@@ -24,9 +24,7 @@ pub fn m(msg: &str, _type: MessageType) {
     }
 
     #[cfg(target_arch = "wasm32")]
-    let msg = msg; // No coloring for WASM log for now
-
-    tracing::info!("{msg}");
+    let _ = (msg, _type);
 }
 
 // TODO: Make with NamedTmpFolder

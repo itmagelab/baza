@@ -90,8 +90,9 @@ fn test_create_from_str() {
         .unwrap();
     let container = builder.build();
     assert_eq!(container.boxes.len(), 2);
-    assert_eq!(&*container.boxes[0].borrow().name, "box1");
-    assert_eq!(&*container.boxes[1].borrow().name, "box2");
+    assert_eq!(container.boxes[0].as_str(), "box1");
+    assert_eq!(container.boxes[1].as_str(), "box2");
+    assert_eq!(container.bundle.as_str(), "bundle1");
     assert_eq!(container.bundles(), vec!["bundle1".to_string()]);
 
     // Case 2: Only bundle (no boxes) -> should fail
@@ -104,6 +105,6 @@ fn test_create_from_str() {
         .unwrap();
     let container = builder.build();
     assert_eq!(container.boxes.len(), 1);
-    assert_eq!(&*container.boxes[0].borrow().name, "spaced_box ");
-    assert_eq!(container.bundles(), vec![" spaced_bundle".to_string()]);
+    assert_eq!(container.boxes[0].as_str(), "spaced_box ");
+    assert_eq!(container.bundle.as_str(), " spaced_bundle");
 }

@@ -2,6 +2,9 @@ use crate::{error::Error, BazaR, TOTP_KEY};
 use exn::ResultExt;
 use totp_rs::{Algorithm, Secret, TOTP};
 
+#[cfg(target_arch = "wasm32")]
+use crate::storage::StorageBackend as _;
+
 /// Generate a new random TOTP secret and register it in the database.
 /// Returns the generated secret as base32, the provisioning URI, and the base64 QR code.
 pub async fn enable() -> BazaR<(String, String, String)> {
