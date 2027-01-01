@@ -65,15 +65,29 @@ where
 }
 
 #[cfg(target_arch = "wasm32")]
+thread_local! {
+    static WEB_STORAGE: std::cell::Cell<Option<&'static self::web::WebStorage>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
 pub async fn with_backend<F, Fut, R>(f: F) -> BazaR<R>
 where
     F: FnOnce(&'static self::web::WebStorage) -> Fut,
     Fut: std::future::Future<Output = BazaR<R>>,
 {
     // WASM runs on a single thread and the type alias `Fut` cannot borrow
-    // from a temporary, so the handle is kept alive for the program lifetime.
-    let backend: &'static self::web::WebStorage =
-        Box::leak(Box::new(self::web::WebStorage::new().await?));
+    // from a temporary, so the handle is created once and kept alive for the
+    // program lifetime.
+    let backend = match WEB_STORAGE.with(|slot| slot.get()) {
+        Some(backend) => backend,
+        None => {
+            let backend: &'static self::web::WebStorage =
+                Box::leak(Box::new(self::web::WebStorage::new().await?));
+            WEB_STORAGE.with(|slot| slot.set(Some(backend)));
+            backend
+        }
+    };
     f(backend).await
 }
 
