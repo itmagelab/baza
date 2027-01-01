@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.3.1] - 2027-01-01
+
+### 🐛 Bug Fixes
+
+- *(build)* Detect workspace version in release recipe
+- *(core)* Cache wasm storage backend across calls
+
+### 🚜 Refactor
+
+- Move inline tests to root tests/ workspace crate
+
 ## [3.3.0] - 2026-08-26
 
 ### 🚀 Features

@@ -4,14 +4,14 @@ members = ["crates/*", "tests"]
 default-members = ["crates/baza"]
 
 [workspace.package]
-version = "3.3.0"
+version = "3.3.1"
 edition = "2021"
 authors = ["Andrey Semenov <i@itmage.ru>"]
 license = "Apache-2.0"
 description = "The base password manager"
 
 [workspace.dependencies]
-baza_core = { path = "crates/baza-core", version = "3.3.0" }
+baza_core = { path = "crates/baza-core", version = "3.3.1" }
 thiserror = "2.0.18"
 tracing = "0.1.44"
 log = "0.4"
